@@ -105,7 +105,3 @@ You can run the script locally if you have git configured.
 ```
 
 If no argument is provided, it attempts to detect the version from the last commit message.
-
-## Releasing
-
-Merging a pull request into `master` releases this action through `.github/workflows/release.yml`: the action tags the merge by its source branch prefix, then moves the major tag (e.g. `v1`) to the new version, so workflows using `jacexh/action-autotag@v1` pick it up on their next run. Branches without a recognized prefix (e.g. `docs/`, `ci/`) and direct pushes do not release.
