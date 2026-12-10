@@ -1,44 +1,35 @@
 # Action AutoTag
 
-A GitHub Action that automatically increments the version and tags the repository based on the source branch name of a merged pull request.
+Tag every merge into your default branch with the next semantic version, chosen by the name of the branch that was merged.
 
-## How it works
+| Merged branch | Bump | Example |
+| --- | --- | --- |
+| `breaking/…`, `major/…` | major | `v1.4.2` → `v2.0.0` |
+| `release/…` | minor | `v1.4.2` → `v1.5.0` |
+| `fix/…`, `hotfix/…`, `bugfix/…`, `feat/…`, `feature/…` | patch | `v1.4.2` → `v1.4.3` |
+| anything else | `default_bump` (patch by default) | |
 
-When a pull request is merged into your default branch (e.g., `main` or `master`), this action parses the merge commit message to determine the source branch name. Based on the source branch prefix, it calculates the next semantic version number and pushes a new tag.
+The prefix must start the branch name and be followed by `/` or `-`: `release-2.0` is a minor bump, `fix/release-notes` is a patch.
 
-### Branch Name Conventions
-
-Supported separators: `/` or `-` (e.g., `release/v1` or `release-v1`).
-
-- `fix`, `hotfix`, `bugfix`, `feat`, `feature`: Triggers a **patch** increment.
-- `release`: Triggers a **minor** increment.
-- `breaking`, `major`: Triggers a **major** increment.
-
-If the branch name does not match these prefixes, it defaults to `patch` (or the value of `default_bump`).
-
-## Usage
-
-Add this action to your workflow file (e.g., `.github/workflows/tag.yml`). It should run after the checkout step.
-
-### Recommended: Trigger on Pull Request Merge
-
-This is the most reliable way to detect the source branch.
+## Quick start
 
 ```yaml
+# .github/workflows/tag.yml
+name: Tag
+
 on:
-  pull_request:
-    branches:
-      - main
-      - master
-    types: [closed]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write       # push the tag
+  pull-requests: read   # find the pull request behind a squash or rebase merge
 
 jobs:
   tag:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.merged == true
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -49,59 +40,75 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-### Alternative: Trigger on Push
+That's all. Merge, squash and rebase merges are all supported.
 
-This works for direct pushes or merges where you want to parse the commit message.
+## How the merged branch is found
+
+The action looks at the commit it runs on (`HEAD`) and takes the source branch from the first of these that knows it:
+
+1. **The `pull_request` event**, when the workflow is triggered by a merged pull request.
+2. **The GitHub API**: the pull request that was merged as `HEAD`. This needs `pull-requests: read`; without it the action logs a hint and goes on.
+3. **The merge commit message**, for merges made locally and pushed: `Merge pull request #N from owner/<branch>`, `Merge branch '<branch>'` or `Merge remote-tracking branch 'origin/<branch>'`.
+
+If none finds a branch, the bump is `default_bump`.
+
+The next version is the highest existing tag in version order (tags are expected to look like `v1.2.3`; with none, `v0.0.0`) bumped as above. The new tag is an annotated tag on `HEAD`.
+
+## Choosing a trigger
+
+**`push` (recommended).** Runs on the commit that actually landed, for every merge method, and its token can push tags even when the pull request came from a fork.
+
+**`pull_request` closed.** Also works, but a pull request from a fork gets a read-only token and cannot push the tag:
 
 ```yaml
 on:
-  push:
-    branches:
-      - main
-      - master
+  pull_request:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    if: github.event.pull_request.merged == true
+    # ... same steps as above
 ```
 
 ## Inputs
 
 | Input | Description | Required | Default |
 | --- | --- | --- | --- |
-| `github_token` | The GitHub token used to push the new tag. Use `${{ secrets.GITHUB_TOKEN }}`. | **Yes** | N/A |
-| `default_bump` | The default increment type if the branch name format is not recognized. Options: `patch`, `minor`, `major`, `none`. | No | `patch` |
+| `github_token` | Token used to push the tag and to look up the merged pull request. Use `${{ secrets.GITHUB_TOKEN }}`. | **Yes** | |
+| `default_bump` | Bump when the branch has no known prefix or cannot be found: `patch`, `minor`, `major`, or `none` to skip tagging. | No | `patch` |
 
 ## Outputs
 
 | Output | Description |
 | --- | --- |
-| `new_tag` | The newly created tag (e.g., `v1.0.1`). |
-| `old_tag` | The previous tag before incrementing (e.g., `v1.0.0`). |
+| `new_tag` | The tag just created, e.g. `v1.0.1`. Empty when nothing was tagged. |
+| `old_tag` | The latest tag before it, e.g. `v1.0.0`. |
 
-### Using Outputs
-
-You can use the outputs in subsequent steps by referencing the `id` of the Auto Tag step:
+For example, publish a GitHub release for each new tag:
 
 ```yaml
-    steps:
-      - name: Auto Tag
-        id: autotag
-        uses: jacexh/action-autotag@v1
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        if: steps.autotag.outputs.new_tag != ''
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.autotag.outputs.new_tag }}
-          body: |
-            Release ${{ steps.autotag.outputs.new_tag }}
-            Previous version: ${{ steps.autotag.outputs.old_tag }}
+          generate_release_notes: true
 ```
 
-## Local Development
+## Versions
 
-You can run the script locally if you have git configured.
+`jacexh/action-autotag@v1` always points to the latest `v1.x.y` release. Pin a full version such as `@v1.0.2`, or a commit SHA, to stay on one release.
+
+## Local development
 
 ```bash
-./autotag.sh [patch|minor|major]
+./autotag.sh [patch|minor|major]   # creates the tag locally; pushes only when INPUT_GITHUB_TOKEN is set
+bash tests/autotag_test.sh         # run the tests
 ```
 
-If no argument is provided, it attempts to detect the version from the last commit message.
+Without an argument the script detects the bump from the last commit message.

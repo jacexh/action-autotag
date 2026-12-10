@@ -1,18 +1,22 @@
 name: 'Auto Tag Action'
-description: 'Automatically tags the repository based on the merged branch name.'
+description: 'Tag each merge with the next semantic version from the merged branch name: fix/ patch, release/ minor, breaking/ major.'
+author: 'jacexh'
+branding:
+  icon: 'tag'
+  color: 'blue'
 inputs:
   github_token:
-    description: 'GitHub Token for pushing tags'
+    description: 'Token to push the tag and look up the merged pull request, e.g. secrets.GITHUB_TOKEN. Needs contents: write, and pull-requests: read on a push trigger.'
     required: true
   default_bump:
-    description: 'Default bump type if branch name does not match (patch, minor, major, none)'
+    description: 'Bump when the merged branch has no known prefix or cannot be found: patch, minor, major, or none to skip tagging.'
     required: false
     default: 'patch'
 outputs:
   new_tag:
-    description: 'The newly created tag (e.g., v1.0.1)'
+    description: 'The tag just created, e.g. v1.0.1. Empty when nothing was tagged.'
   old_tag:
-    description: 'The previous tag before incrementing (e.g., v1.0.0)'
+    description: 'The latest tag before it, e.g. v1.0.0.'
 runs:
   using: 'docker'
   image: 'Dockerfile'
