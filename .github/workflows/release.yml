@@ -1,0 +1,49 @@
+name: Release
+
+# Tags every merge into master with this action itself, then moves the major
+# tag (v1, v2, ...) so that users of `jacexh/action-autotag@v1` get the release.
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write       # push the new tag and move the major tag
+  pull-requests: read   # find the merged pull request behind a squash merge
+
+# Two merges in quick succession must not compute the same next version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Test
+        run: bash tests/autotag_test.sh
+
+      - name: Auto Tag
+        id: autotag
+        uses: ./
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # Only branches named fix/, feat/, release/, breaking/ ... release;
+          # direct pushes and other branches (docs/, ci/, ...) do not.
+          default_bump: none
+
+      # Same job on purpose: a tag pushed with GITHUB_TOKEN triggers no other workflow.
+      - name: Move major tag
+        if: steps.autotag.outputs.new_tag != ''
+        env:
+          NEW_TAG: ${{ steps.autotag.outputs.new_tag }}
+        run: |
+          major="${NEW_TAG%%.*}"
+          git tag -fa "$major" -m "Update $major to $NEW_TAG" "$NEW_TAG^{commit}"
+          git push -f origin "refs/tags/$major"
+          echo "Moved $major to $NEW_TAG" >> "$GITHUB_STEP_SUMMARY"
