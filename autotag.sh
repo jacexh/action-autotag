@@ -93,7 +93,7 @@ main() {
   # Git Configuration
   # ==================================
 
-  git config --global --add safe.directory "$GITHUB_WORKSPACE"
+  git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}"
 
   if [ -z "$(git config user.name)" ]; then
     git config user.name "${GITHUB_ACTOR:-github-actions}"
