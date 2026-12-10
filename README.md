@@ -4,7 +4,13 @@ A GitHub Action that automatically increments the version and tags the repositor
 
 ## How it works
 
-When a pull request is merged into your default branch (e.g., `main` or `master`), this action parses the merge commit message to determine the source branch name. Based on the source branch prefix, it calculates the next semantic version number and pushes a new tag.
+When a pull request is merged into your default branch (e.g., `main` or `master`), this action finds the source branch of the merged commit, calculates the next semantic version number from its prefix, and pushes a new tag.
+
+The source branch is taken from, in order:
+
+1. the `pull_request` event payload, when triggered by a pull request;
+2. the GitHub API: the pull request that was merged as the pushed commit. This works for merge commits, squash merges and rebase merges alike;
+3. the merge commit message (`Merge pull request #N from owner/<branch>`, `Merge branch '<branch>'`), for merges made locally and pushed without a pull request.
 
 ### Branch Name Conventions
 
@@ -14,7 +20,8 @@ Supported separators: `/` or `-` (e.g., `release/v1` or `release-v1`).
 - `release`: Triggers a **minor** increment.
 - `breaking`, `major`: Triggers a **major** increment.
 
-If the branch name does not match these prefixes, it defaults to `patch` (or the value of `default_bump`).
+The prefix must start the branch name: `fix/release-notes` is a patch, not a minor.
+If the branch name does not match these prefixes, or no source branch is found, it defaults to `patch` (or the value of `default_bump`).
 
 ## Usage
 
@@ -51,7 +58,7 @@ jobs:
 
 ### Alternative: Trigger on Push
 
-This works for direct pushes or merges where you want to parse the commit message.
+This works with every merge method, including squash merges. The token needs `pull-requests: read` to look up the merged pull request; without it, only merge commit messages are recognized.
 
 ```yaml
 on:
@@ -59,6 +66,10 @@ on:
     branches:
       - main
       - master
+
+permissions:
+  contents: write
+  pull-requests: read
 ```
 
 ## Inputs
@@ -104,4 +115,10 @@ You can run the script locally if you have git configured.
 ./autotag.sh [patch|minor|major]
 ```
 
-If no argument is provided, it attempts to detect the version from the last commit message.
+If no argument is provided, it attempts to detect the source branch from the last commit message.
+
+Run the tests with:
+
+```bash
+bash tests/autotag_test.sh
+```

@@ -4,140 +4,187 @@
 set -euo pipefail
 
 # ==================================
-# Git Configuration
+# Source branch -> bump type
 # ==================================
+#
+# The bump type is a property of the branch that was merged, so every trigger
+# first finds that branch, then applies this one rule to it. A prefix only
+# counts at the start of the branch name.
 
-git config --global --add safe.directory "$GITHUB_WORKSPACE"
+bump_for_branch() {
+  local branch="$1"
+  if [[ "$branch" =~ ^(breaking|major)[/-] ]]; then
+    echo "major"
+  elif [[ "$branch" =~ ^release[/-] ]]; then
+    echo "minor"
+  elif [[ "$branch" =~ ^(fix|hotfix|bugfix|feat|feature)[/-] ]]; then
+    echo "patch"
+  else
+    echo "${INPUT_DEFAULT_BUMP:-patch}"
+  fi
+}
 
-if [ -z "$(git config user.name)" ]; then
-  git config user.name "${GITHUB_ACTOR:-github-actions}"
-  git config user.email "${GITHUB_ACTOR:-github-actions}@users.noreply.github.com"
-fi
+# The merged pull request whose result is commit $1, asked of the GitHub API.
+# Works for merge, squash and rebase merges alike: in each case the pull
+# request's merge_commit_sha is the commit that landed on the base branch.
+branch_from_api() {
+  local sha="$1"
+  if [ -z "${INPUT_GITHUB_TOKEN-}" ] || [ -z "${GITHUB_REPOSITORY-}" ]; then
+    return 0
+  fi
+  local body
+  if ! body=$(curl -fsSL \
+      -H "Authorization: Bearer $INPUT_GITHUB_TOKEN" \
+      -H "Accept: application/vnd.github+json" \
+      "${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY/commits/$sha/pulls"); then
+    echo "Could not list pull requests for $sha; the token may lack 'pull-requests: read'." >&2
+    return 0
+  fi
+  jq -r --arg sha "$sha" \
+    '[.[] | select(.merged_at != null and .merge_commit_sha == $sha)][0].head.ref // empty' \
+    <<<"$body" 2>/dev/null || true
+}
 
-# ==================================
-# Get latest version from git tags
-# ==================================
+# The source branch named by a merge commit subject that GitHub or git wrote.
+# Used when no pull request produced the commit, e.g. a local merge pushed.
+branch_from_subject() {
+  local msg="$1"
+  local re_pr='^Merge pull request #[0-9]+ from [^/]+/(.+)$'
+  local re_remote="^Merge remote-tracking branch '[^/']+/([^']+)'"
+  local re_branch="^Merge branch '([^']+)'"
+  if [[ "$msg" =~ $re_pr ]] || [[ "$msg" =~ $re_remote ]] || [[ "$msg" =~ $re_branch ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
 
-git fetch --tags --force || true
-GIT_TAGS=$(git tag --sort=version:refname)
-GIT_TAG_LATEST=$(echo "$GIT_TAGS" | tail -n 1)
+# Prints the source branch of HEAD, or nothing when it cannot be found.
+detect_source_branch() {
+  local branch=""
 
-if [ -z "$GIT_TAG_LATEST" ]; then
-  GIT_TAG_LATEST="v0.0.0"
-fi
+  case "${GITHUB_EVENT_NAME-}" in
+    pull_request|pull_request_target)
+      if [ -f "${GITHUB_EVENT_PATH-}" ]; then
+        branch=$(jq -r '.pull_request.head.ref // empty' "$GITHUB_EVENT_PATH")
+        [ -n "$branch" ] && echo "Source branch from pull request event: $branch" >&2
+      fi
+      ;;
+  esac
 
-OLD_TAG_NAME="$GIT_TAG_LATEST"
-GIT_TAG_LATEST=$(echo "$GIT_TAG_LATEST" | sed 's/^v//')
+  if [ -z "$branch" ]; then
+    local sha
+    sha=$(git rev-parse HEAD)
+    branch=$(branch_from_api "$sha")
+    [ -n "$branch" ] && echo "Source branch from the pull request merged as $sha: $branch" >&2
+  fi
 
-echo "Current version: v$GIT_TAG_LATEST"
+  if [ -z "$branch" ]; then
+    local subject
+    subject=$(git log -1 --pretty=%s)
+    echo "Last commit message: $subject" >&2
+    branch=$(branch_from_subject "$subject")
+    [ -n "$branch" ] && echo "Source branch from merge commit message: $branch" >&2
+  fi
 
-# ==================================
-# Determine Version Increment Type
-# ==================================
+  printf '%s\n' "$branch"
+}
 
-VERSION_TYPE="${1-}"
+main() {
+  # ==================================
+  # Git Configuration
+  # ==================================
 
-if [ -z "$VERSION_TYPE" ]; then
-  SOURCE_BRANCH=""
-  
-  # 1. Try to get branch from Pull Request event
-  if [ "${GITHUB_EVENT_NAME-}" = "pull_request" ] && [ -f "${GITHUB_EVENT_PATH-}" ]; then
-    IS_MERGED=$(jq -r '.pull_request.merged' "$GITHUB_EVENT_PATH")
-    if [ "$IS_MERGED" != "true" ]; then
+  git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+  if [ -z "$(git config user.name)" ]; then
+    git config user.name "${GITHUB_ACTOR:-github-actions}"
+    git config user.email "${GITHUB_ACTOR:-github-actions}@users.noreply.github.com"
+  fi
+
+  # ==================================
+  # Get latest version from git tags
+  # ==================================
+
+  git fetch --tags --force || true
+  local GIT_TAGS GIT_TAG_LATEST OLD_TAG_NAME
+  GIT_TAGS=$(git tag --sort=version:refname)
+  GIT_TAG_LATEST=$(echo "$GIT_TAGS" | tail -n 1)
+
+  if [ -z "$GIT_TAG_LATEST" ]; then
+    GIT_TAG_LATEST="v0.0.0"
+  fi
+
+  OLD_TAG_NAME="$GIT_TAG_LATEST"
+  GIT_TAG_LATEST=$(echo "$GIT_TAG_LATEST" | sed 's/^v//')
+
+  echo "Current version: v$GIT_TAG_LATEST"
+
+  # ==================================
+  # Determine Version Increment Type
+  # ==================================
+
+  local VERSION_TYPE="${1-}"
+
+  if [ -z "$VERSION_TYPE" ]; then
+    if [[ "${GITHUB_EVENT_NAME-}" == pull_request* ]] && [ -f "${GITHUB_EVENT_PATH-}" ] \
+        && [ "$(jq -r '.pull_request.merged' "$GITHUB_EVENT_PATH")" != "true" ]; then
       echo "Pull request closed without merge. Skipping tag."
       exit 0
     fi
-    SOURCE_BRANCH="$GITHUB_HEAD_REF"
-    echo "Detected branch from Pull Request: $SOURCE_BRANCH"
+
+    local SOURCE_BRANCH
+    SOURCE_BRANCH=$(detect_source_branch)
+    if [ -z "$SOURCE_BRANCH" ]; then
+      echo "Source branch not detected. Using default bump."
+    fi
+    VERSION_TYPE=$(bump_for_branch "$SOURCE_BRANCH")
   fi
 
-  # 2. Try to detect from the last commit message if branch not found
-  if [ -z "$SOURCE_BRANCH" ]; then
-    LAST_MSG=$(git log -1 --pretty=%s)
-    echo "Last commit message: $LAST_MSG"
-    
-    # Patch: fix, hotfix, bugfix, feat, feature or others
-    PAT_FROM_PATCH="from .*/(fix|hotfix|bugfix|feat|feature)[/-].*"
-    PAT_MERGE_PATCH="Merge branch '(fix|hotfix|bugfix|feat|feature)[/-].*'"
-    
-    # Minor: release only
-    PAT_FROM_MINOR="from .*/(release)[/-].*"
-    PAT_MERGE_MINOR="Merge branch '(release)[/-].*'"
-    
-    # Major: breaking (explicit only)
-    PAT_FROM_MAJOR="from .*/(breaking|major)[/-].*"
-    PAT_MERGE_MAJOR="Merge branch '(breaking|major)[/-].*'"
+  echo "Bump type: $VERSION_TYPE"
 
-    if [[ "$LAST_MSG" =~ $PAT_FROM_MINOR ]] || [[ "$LAST_MSG" =~ $PAT_MERGE_MINOR ]]; then
-      VERSION_TYPE="minor"
-    elif [[ "$LAST_MSG" =~ $PAT_FROM_MAJOR ]] || [[ "$LAST_MSG" =~ $PAT_MERGE_MAJOR ]]; then
-      VERSION_TYPE="major"
-    elif [[ "$LAST_MSG" =~ $PAT_FROM_PATCH ]] || [[ "$LAST_MSG" =~ $PAT_MERGE_PATCH ]]; then
-      VERSION_TYPE="patch"
-    else
-      # Default behavior for unknown branch types (often just 'patch')
-       VERSION_TYPE="${INPUT_DEFAULT_BUMP:-patch}"
-    fi
+  # ==================================
+  # Increment version number
+  # ==================================
+
+  local VERSION_NEXT=""
+
+  if [ "$VERSION_TYPE" = "patch" ]; then
+    VERSION_NEXT="$(echo "$GIT_TAG_LATEST" | awk -F. '{printf "%d.%d.%d", $1, $2, $3+1}')"
+  elif [ "$VERSION_TYPE" = "minor" ]; then
+    VERSION_NEXT="$(echo "$GIT_TAG_LATEST" | awk -F. '{printf "%d.%d.%d", $1, $2+1, 0}')"
+  elif [ "$VERSION_TYPE" = "major" ]; then
+    VERSION_NEXT="$(echo "$GIT_TAG_LATEST" | awk -F. '{printf "%d.%d.%d", $1+1, 0, 0}')"
+  elif [ "$VERSION_TYPE" = "none" ]; then
+    echo "Bump type is 'none'. Skipping tag creation."
+    exit 0
   else
-    # Detect from SOURCE_BRANCH (for pull_request events)
-    if [[ "$SOURCE_BRANCH" =~ ^(release)[/-].* ]]; then
-      VERSION_TYPE="minor"
-    elif [[ "$SOURCE_BRANCH" =~ ^(breaking|major)[/-].* ]]; then
-      VERSION_TYPE="major"
-    else
-      # fix, hotfix, feat, feature or any other branch name -> patch (or default)
-      VERSION_TYPE="patch"
-    fi
+    printf "\nError: invalid VERSION_TYPE '%s'\n\n" "$VERSION_TYPE"
+    exit 1
   fi
 
-  # 3. Final Fallback/Safety Check (though logic above covers most)
-  if [ -z "$VERSION_TYPE" ]; then
-    VERSION_TYPE="${INPUT_DEFAULT_BUMP:-patch}"
-    echo "Branch type not detected. Defaulting to: $VERSION_TYPE"
+  # ==================================
+  # Create and Push Git Tag
+  # ==================================
+
+  local TAG_NAME="v$VERSION_NEXT"
+  echo "Next version: $TAG_NAME"
+
+  # Output to GitHub Actions
+  if [ -n "${GITHUB_OUTPUT-}" ]; then
+    echo "old_tag=$OLD_TAG_NAME" >> "$GITHUB_OUTPUT"
+    echo "new_tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
   fi
-fi
 
-echo "Bump type: $VERSION_TYPE"
+  git tag -a "$TAG_NAME" -m "Release: $TAG_NAME"
 
-# ==================================
-# Increment version number
-# ==================================
+  if [ -n "${INPUT_GITHUB_TOKEN-}" ]; then
+      git remote set-url origin "https://x-access-token:${INPUT_GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+      echo "Pushing tag $TAG_NAME to origin..."
+      git push origin "$TAG_NAME"
+  else
+      echo "INPUT_GITHUB_TOKEN not set. Skipping push."
+  fi
+}
 
-VERSION_NEXT=""
-
-if [ "$VERSION_TYPE" = "patch" ]; then
-  VERSION_NEXT="$(echo "$GIT_TAG_LATEST" | awk -F. '{printf "%d.%d.%d", $1, $2, $3+1}')"
-elif [ "$VERSION_TYPE" = "minor" ]; then
-  VERSION_NEXT="$(echo "$GIT_TAG_LATEST" | awk -F. '{printf "%d.%d.%d", $1, $2+1, 0}')"
-elif [ "$VERSION_TYPE" = "major" ]; then
-  VERSION_NEXT="$(echo "$GIT_TAG_LATEST" | awk -F. '{printf "%d.%d.%d", $1+1, 0, 0}')"
-elif [ "$VERSION_TYPE" = "none" ]; then
-  echo "Bump type is 'none'. Skipping tag creation."
-  exit 0
-else
-  printf "\nError: invalid VERSION_TYPE '$VERSION_TYPE'\n\n"
-  exit 1
-fi
-
-# ==================================
-# Create and Push Git Tag
-# ==================================
-
-TAG_NAME="v$VERSION_NEXT"
-echo "Next version: $TAG_NAME"
-
-# Output to GitHub Actions
-if [ -n "${GITHUB_OUTPUT-}" ]; then
-  echo "old_tag=$OLD_TAG_NAME" >> "$GITHUB_OUTPUT"
-  echo "new_tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
-fi
-
-git tag -a "$TAG_NAME" -m "Release: $TAG_NAME"
-
-if [ -n "${INPUT_GITHUB_TOKEN-}" ]; then
-    git remote set-url origin "https://x-access-token:${INPUT_GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-    echo "Pushing tag $TAG_NAME to origin..."
-    git push origin "$TAG_NAME"
-else
-    echo "INPUT_GITHUB_TOKEN not set. Skipping push."
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
 fi
